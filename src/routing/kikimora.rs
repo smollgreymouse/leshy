@@ -143,6 +143,8 @@ struct ControlResponse {
 }
 
 /// The slice of the controller snapshot the subscription pump consumes.
+/// Family readiness is tracked separately because it can change while the
+/// selected-route publication generation and interface stay the same.
 /// Unknown fields are ignored, absent fields default.
 #[derive(Debug, Clone, Deserialize)]
 struct CoreSnapshot {
@@ -155,6 +157,8 @@ struct CoreRole {
     id: String,
     #[serde(default)]
     publication: Option<CorePublication>,
+    #[serde(default)]
+    validation: Option<CoreValidation>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -163,6 +167,32 @@ struct CorePublication {
     zone: Option<String>,
     #[serde(default)]
     generation: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct CoreValidation {
+    #[serde(default)]
+    families: Option<CoreFamilies>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+struct CoreFamilies {
+    #[serde(default)]
+    ipv4: Option<CoreFamily>,
+    #[serde(default)]
+    ipv6: Option<CoreFamily>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+struct CoreFamily {
+    #[serde(default)]
+    ready: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ObservedRoleGeneration {
+    publication: Option<u64>,
+    families: Option<CoreFamilies>,
 }
 
 // ---------------------------------------------------------------------------
@@ -633,7 +663,7 @@ async fn subscription_pump(
     required: Vec<&'static str>,
 ) {
     let mut backoff = RECONNECT_MIN;
-    let mut generations: HashMap<String, u64> = HashMap::new();
+    let mut generations: HashMap<String, ObservedRoleGeneration> = HashMap::new();
     loop {
         let started = tokio::time::Instant::now();
         match subscription_session(&socket_path, &tx, &required, &mut generations).await {
@@ -657,7 +687,7 @@ async fn subscription_session(
     socket_path: &str,
     tx: &mpsc::UnboundedSender<RouteInvalidation>,
     required: &[&'static str],
-    generations: &mut HashMap<String, u64>,
+    generations: &mut HashMap<String, ObservedRoleGeneration>,
 ) -> Result<()> {
     let mut conn = connect(socket_path).await?;
 
@@ -717,17 +747,17 @@ async fn subscription_session(
     }
 }
 
-/// Pure core of the pump: given the previous per-role generations and a fresh
-/// controller snapshot, decide the invalidations and advance the map.
+/// Pure core of the pump: given prior per-role publication generations and
+/// family readiness, decide the invalidations and advance the map.
 ///
-/// The controller bumps the generation on every change that makes the
-/// previous routes stale (transport generation, ifindex, family readiness,
-/// freeze/withdraw cycles). A role with a zone invalidates just that zone;
-/// a change that cannot be attributed to a zone marks global authority
-/// unknown. `Full` is reserved for local kernel snapshots and is never
-/// emitted by the managed backend.
+/// The publication generation covers transport generation, ifindex and
+/// freeze/withdraw cycles. Family readiness can change without republishing
+/// the interface, so it independently invalidates the zone's cached routes.
+/// A role with a zone invalidates just that zone; a change that cannot be
+/// attributed to a zone marks global authority unknown. `Full` is reserved
+/// for local kernel snapshots and is never emitted by the managed backend.
 fn snapshot_invalidations(
-    generations: &mut HashMap<String, u64>,
+    generations: &mut HashMap<String, ObservedRoleGeneration>,
     snapshot: &CoreSnapshot,
 ) -> Vec<RouteInvalidation> {
     let mut out = Vec::new();
@@ -735,11 +765,26 @@ fn snapshot_invalidations(
         let Some(publication) = &role.publication else {
             continue;
         };
-        let changed = match publication.generation {
-            Some(gen) => generations.insert(role.id.clone(), gen) != Some(gen),
-            None => false,
-        };
-        if !changed {
+        let previous = generations.get(&role.id).cloned().unwrap_or_default();
+        let generation_changed = publication
+            .generation
+            .is_some_and(|generation| previous.publication != Some(generation));
+        let current_families = role
+            .validation
+            .as_ref()
+            .and_then(|validation| validation.families.clone());
+        let family_readiness_changed = matches!(
+            (&previous.families, &current_families),
+            (Some(previous), Some(current)) if previous != current
+        );
+        let observed = generations.entry(role.id.clone()).or_default();
+        if let Some(generation) = publication.generation {
+            observed.publication = Some(generation);
+        }
+        if let Some(families) = current_families {
+            observed.families = Some(families);
+        }
+        if !generation_changed && !family_readiness_changed {
             continue;
         }
         match &publication.zone {
@@ -1421,7 +1466,13 @@ mod tests {
     #[test]
     fn generation_change_invalidates_the_zone() {
         let mut generations = HashMap::new();
-        generations.insert("primary".to_string(), 9);
+        generations.insert(
+            "primary".to_string(),
+            ObservedRoleGeneration {
+                publication: Some(9),
+                families: None,
+            },
+        );
         let snapshot: CoreSnapshot = serde_json::from_str(
             r#"{"roles":[{"id":"primary","publication":{"zone":"primary","generation":10}}]}"#,
         )
@@ -1475,6 +1526,38 @@ mod tests {
         let out = snapshot_invalidations(&mut generations, &snapshot);
         assert_eq!(out, vec![RouteInvalidation::Zone("primary".to_string())]);
         assert!(snapshot_invalidations(&mut generations, &snapshot).is_empty());
+    }
+
+    #[test]
+    fn family_readiness_change_invalidates_cached_zone_routes() {
+        let mut generations = HashMap::new();
+        let ready: CoreSnapshot = serde_json::from_str(
+            r#"{"roles":[{"id":"primary","publication":{"zone":"primary","generation":5},"validation":{"families":{"ipv4":{"ready":true},"ipv6":{"ready":true}}}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            snapshot_invalidations(&mut generations, &ready),
+            vec![RouteInvalidation::Zone("primary".to_string())]
+        );
+
+        let ipv6_lost: CoreSnapshot = serde_json::from_str(
+            r#"{"roles":[{"id":"primary","publication":{"zone":"primary","generation":5},"validation":{"families":{"ipv4":{"ready":true},"ipv6":{"ready":false}}}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            snapshot_invalidations(&mut generations, &ipv6_lost),
+            vec![RouteInvalidation::Zone("primary".to_string())]
+        );
+        assert!(snapshot_invalidations(&mut generations, &ipv6_lost).is_empty());
+
+        let ipv6_restored: CoreSnapshot = serde_json::from_str(
+            r#"{"roles":[{"id":"primary","publication":{"zone":"primary","generation":5},"validation":{"families":{"ipv4":{"ready":true},"ipv6":{"ready":true}}}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            snapshot_invalidations(&mut generations, &ipv6_restored),
+            vec![RouteInvalidation::Zone("primary".to_string())]
+        );
     }
 
     #[test]
