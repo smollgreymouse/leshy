@@ -5,7 +5,9 @@ use crate::dns::cache::DnsCache;
 use crate::routing::{RouteError, RouteManager};
 use crate::zones::{MatchedZone, ZoneMatcher};
 use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
-use hickory_proto::rr::RecordType;
+use hickory_proto::rr::rdata::svcb::{SvcParamKey, SvcParamValue, SVCB};
+use hickory_proto::rr::rdata::HTTPS;
+use hickory_proto::rr::{RData, Record, RecordType};
 use hickory_server::authority::MessageResponseBuilder;
 use hickory_server::server::{Request, RequestHandler, ResponseHandler, ResponseInfo};
 use std::net::{IpAddr, SocketAddr};
@@ -232,8 +234,10 @@ impl DnsHandler {
             None => return Ok(RouteResponse::NoRouteNeeded), // No zone match, no routing needed
         };
 
-        // Extract A and AAAA records from answers
-        let ips: Vec<IpAddr> = message
+        // Addresses that need a selected route: A/AAAA answers and the
+        // ipv4hint/ipv6hint addresses of HTTPS/SVCB answers. Browsers connect
+        // to hints directly, so a hint without a route would leave the tunnel.
+        let mut ips: Vec<IpAddr> = message
             .answers()
             .iter()
             .filter_map(|record| match record.record_type() {
@@ -248,9 +252,12 @@ impl DnsHandler {
                 _ => None,
             })
             .collect();
+        for record in message.answers() {
+            ips.extend(https_hint_ips(record));
+        }
 
         if ips.is_empty() {
-            tracing::debug!(qname = qname, "No A/AAAA records in response");
+            tracing::debug!(qname = qname, "No A/AAAA/HTTPS hint records in response");
             return Ok(RouteResponse::NoRouteNeeded);
         }
 
@@ -298,9 +305,7 @@ impl DnsHandler {
                         && crate::routing::family_of(ip) == crate::routing::AddressFamily::V6
                     {
                         suppressed = true;
-                        message
-                            .answers_mut()
-                            .retain(|record| record.record_type() != RecordType::AAAA);
+                        without_ipv6_in_place(message);
                         continue;
                     }
                 }
@@ -497,16 +502,91 @@ fn denial_rank(error: &RouteError) -> u8 {
     }
 }
 
-/// Remove AAAA answers from a response before it reaches a client of an
-/// IPv4-only zone. The remaining A records keep their TTLs, so the cache and
-/// the client treat the answer as an authoritative “no IPv6 here”.
-fn without_aaaa(mut message: Message) -> Message {
+/// Address hints carried by an HTTPS/SVCB record (`ipv4hint`/`ipv6hint`).
+///
+/// Clients (Firefox, curl) prefer these over the A/AAAA answers for the same
+/// name, so they are route intents exactly like A/AAAA records. Non-HTTPS
+/// records yield nothing.
+fn https_hint_ips(record: &Record) -> Vec<IpAddr> {
+    let Some(data) = record.data() else {
+        return Vec::new();
+    };
+    let svcb = match data {
+        RData::HTTPS(https) => &https.0,
+        RData::SVCB(svcb) => svcb,
+        _ => return Vec::new(),
+    };
+    let mut ips = Vec::new();
+    for (key, value) in svcb.svc_params() {
+        match (key, value) {
+            (SvcParamKey::Ipv4Hint, SvcParamValue::Ipv4Hint(hints)) => {
+                ips.extend(hints.0.iter().map(|a| IpAddr::V4(a.0)));
+            }
+            (SvcParamKey::Ipv6Hint, SvcParamValue::Ipv6Hint(hints)) => {
+                ips.extend(hints.0.iter().map(|a| IpAddr::V6(a.0)));
+            }
+            _ => {}
+        }
+    }
+    ips
+}
+
+/// Drop `ipv6hint` from an HTTPS/SVCB record. The client then uses the A/AAAA
+/// answers, which Leshy routes, instead of connecting to an unrouted IPv6
+/// hint over the physical link.
+fn without_ipv6_hint(record: &Record) -> Option<Record> {
+    let data = record.data()?;
+    let (svcb, is_https) = match data {
+        RData::HTTPS(https) => (&https.0, true),
+        RData::SVCB(svcb) => (svcb, false),
+        _ => return None,
+    };
+    if !svcb
+        .svc_params()
+        .iter()
+        .any(|(key, _)| *key == SvcParamKey::Ipv6Hint)
+    {
+        return None;
+    }
+    let params: Vec<_> = svcb
+        .svc_params()
+        .iter()
+        .filter(|(key, _)| *key != SvcParamKey::Ipv6Hint)
+        .cloned()
+        .collect();
+    let filtered = SVCB::new(svcb.svc_priority(), svcb.target_name().clone(), params);
+    let rdata = if is_https {
+        RData::HTTPS(HTTPS(filtered))
+    } else {
+        RData::SVCB(filtered)
+    };
+    let mut rewritten = record.clone();
+    rewritten.set_data(Some(rdata));
+    Some(rewritten)
+}
+
+/// Remove everything that would let a client reach IPv6 outside the tunnel:
+/// AAAA answers and the `ipv6hint` of HTTPS/SVCB answers.
+fn without_ipv6_in_place(message: &mut Message) {
     let answers: Vec<_> = message
         .take_answers()
         .into_iter()
-        .filter(|record| record.record_type() != RecordType::AAAA)
+        .filter_map(|record| match record.record_type() {
+            RecordType::AAAA => None,
+            RecordType::HTTPS | RecordType::SVCB => {
+                Some(without_ipv6_hint(&record).unwrap_or(record))
+            }
+            _ => Some(record),
+        })
         .collect();
     message.insert_answers(answers);
+}
+
+/// Remove IPv6 answers from a response before it reaches a client of an
+/// IPv4-only zone. The remaining A records keep their TTLs, so the cache and
+/// the client treat the answer as an authoritative “no IPv6 here”.
+fn without_aaaa(mut message: Message) -> Message {
+    without_ipv6_in_place(&mut message);
     message
 }
 
@@ -865,6 +945,51 @@ mod tests {
         let types: Vec<_> = filtered.answers().iter().map(|r| r.record_type()).collect();
         assert_eq!(types, vec![RecordType::A]);
         assert_eq!(filtered.response_code(), ResponseCode::NoError);
+    }
+
+    fn make_https_response(qname: &str, ipv4: &[Ipv4Addr], ipv6: &[std::net::Ipv6Addr]) -> Message {
+        use hickory_proto::rr::rdata::svcb::IpHint;
+        use hickory_proto::rr::rdata::{A, AAAA};
+        let mut params = Vec::new();
+        if !ipv4.is_empty() {
+            params.push((
+                SvcParamKey::Ipv4Hint,
+                SvcParamValue::Ipv4Hint(IpHint(ipv4.iter().map(|a| A(*a)).collect())),
+            ));
+        }
+        if !ipv6.is_empty() {
+            params.push((
+                SvcParamKey::Ipv6Hint,
+                SvcParamValue::Ipv6Hint(IpHint(ipv6.iter().map(|a| AAAA(*a)).collect())),
+            ));
+        }
+        let svcb = SVCB::new(1, Name::from_str(".").unwrap(), params);
+        let mut msg = Message::new();
+        msg.set_message_type(MessageType::Response);
+        msg.set_response_code(ResponseCode::NoError);
+        msg.add_answer(Record::from_rdata(
+            Name::from_str(qname).unwrap(),
+            60,
+            RData::HTTPS(HTTPS(svcb)),
+        ));
+        msg
+    }
+
+    #[test]
+    fn ipv4_only_zone_strips_ipv6_hint_from_https_answers() {
+        let v4 = Ipv4Addr::new(104, 18, 32, 47);
+        let v6 = std::net::Ipv6Addr::new(0x2606, 0x4700, 0x4408, 0, 0, 0, 0xac40, 0x9bd1);
+        let filtered = without_aaaa(make_https_response("example.com.", &[v4], &[v6]));
+        let https = filtered.answers()[0].data().unwrap().as_https().unwrap();
+        let keys: Vec<_> = https.svc_params().iter().map(|(k, _)| *k).collect();
+        assert!(keys.contains(&SvcParamKey::Ipv4Hint), "v4 hint must stay");
+        assert!(
+            !keys.contains(&SvcParamKey::Ipv6Hint),
+            "v6 hint must be gone"
+        );
+        // The IPv4 hint is still a route intent.
+        let ips = https_hint_ips(&filtered.answers()[0]);
+        assert_eq!(ips, vec![IpAddr::V4(v4)]);
     }
 
     #[test]
@@ -1237,6 +1362,86 @@ route_target = "192.0.2.1"
         let types: Vec<_> = answer.answers().iter().map(|r| r.record_type()).collect();
         assert_eq!(types, vec![RecordType::A]);
         assert_eq!(backend.ensure_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn https_rr_hint_addresses_get_routes_and_lose_ipv6_hint_when_disabled() {
+        let backend = Arc::new(FakeBackend::new());
+        let config = e2e_config(
+            RouteFailureMode::Servfail,
+            crate::routing::DEFAULT_MAX_DYNAMIC_ROUTES,
+        );
+        let handler = e2e_handler(config, &backend);
+        let v4 = Ipv4Addr::new(104, 18, 32, 47);
+        let v6 = std::net::Ipv6Addr::new(0x2606, 0x4700, 0x4408, 0, 0, 0, 0xac40, 0x9bd1);
+        handler.cache.insert(
+            "example.com.",
+            RecordType::HTTPS,
+            make_https_response("example.com.", &[v4], &[v6]),
+            Duration::from_secs(60),
+        );
+
+        let answer = run_query(&handler, "example.com", RecordType::HTTPS).await;
+        assert_eq!(answer.response_code(), ResponseCode::NoError);
+        let https = answer.answers()[0].data().unwrap().as_https().unwrap();
+        let keys: Vec<_> = https.svc_params().iter().map(|(k, _)| *k).collect();
+        assert!(keys.contains(&SvcParamKey::Ipv4Hint));
+        assert!(!keys.contains(&SvcParamKey::Ipv6Hint));
+        // The IPv4 hint was verified through the zone; the IPv6 hint never
+        // produced a route intent or reached the client.
+        assert_eq!(backend.ensure_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn https_rr_ipv6_hint_is_stripped_when_controller_denies_family() {
+        use crate::routing::kikimora::{
+            fake::{test_identity, FakeTransport},
+            KikimoraRouteBackend,
+        };
+
+        let transport = Arc::new(FakeTransport::new());
+        let mut v6denial = crate::routing::kikimora::fake::applied_result("2001:db8::10/128", 6);
+        v6denial.state = "denied".to_string();
+        v6denial.reason = Some("family 6 is not ready for this role".to_string());
+        transport.set_result_for_family(6, v6denial);
+        transport.set_result(crate::routing::kikimora::fake::applied_result(
+            "104.18.32.47/32",
+            4,
+        ));
+        let backend = KikimoraRouteBackend::with_test_transport_identity(
+            Box::new(Arc::clone(&transport)),
+            test_identity(),
+        );
+        let mut config = e2e_config(
+            RouteFailureMode::Servfail,
+            crate::routing::DEFAULT_MAX_DYNAMIC_ROUTES,
+        );
+        config.zones[0].ipv6 = true;
+        config.zones[0].route_target_ipv6 = Some("2001:db8::1".to_string());
+        let matcher = ZoneMatcher::new(config.zones.clone()).unwrap();
+        let manager = RouteManager::with_backend(
+            Arc::new(backend),
+            config.server.route_aggregation_prefix,
+            config.server.max_dynamic_routes,
+        );
+        let handler = DnsHandler::with_route_manager(config, matcher, manager);
+        let v4 = Ipv4Addr::new(104, 18, 32, 47);
+        let v6 = std::net::Ipv6Addr::new(0x2606, 0x4700, 0x4408, 0, 0, 0, 0xac40, 0x9bd1);
+        handler.cache.insert(
+            "example.com.",
+            RecordType::HTTPS,
+            make_https_response("example.com.", &[v4], &[v6]),
+            Duration::from_secs(60),
+        );
+
+        let answer = run_query(&handler, "example.com", RecordType::HTTPS).await;
+        assert_eq!(answer.response_code(), ResponseCode::NoError);
+        let https = answer.answers()[0].data().unwrap().as_https().unwrap();
+        let keys: Vec<_> = https.svc_params().iter().map(|(k, _)| *k).collect();
+        assert!(keys.contains(&SvcParamKey::Ipv4Hint));
+        assert!(!keys.contains(&SvcParamKey::Ipv6Hint));
+        // Both hints were attempted; only the IPv6 intent was denied.
+        assert_eq!(transport.call_count(), 2);
     }
 
     #[tokio::test]
